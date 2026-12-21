@@ -219,6 +219,27 @@ def has_unsaved_changes(saved: dict, edited: dict) -> bool:
     return _editable_view(saved) != _editable_view(edited)
 
 
+def get_edit_problem(saved: dict, edited: dict) -> Optional[str]:
+    """
+    Return None if save_story_edits() would accept this edited content,
+    otherwise the reason it would be refused. Nothing is saved.
+
+    It runs the same checks as save_story_edits() on the content: locked
+    parts, blank dialogue lines and the complete Story Agent validation.
+    It does NOT check the story's status; use is_editable() for that.
+    """
+    try:
+        _check_locked_parts(saved, edited)
+        story_agent._validate_and_clean(edited)
+    except StoryReviewError as exc:
+        return str(exc)
+    except ValueError as exc:  # includes StoryLengthError
+        return str(exc)
+    except _SHAPE_ERRORS:
+        return "The story data is not in the expected format."
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------

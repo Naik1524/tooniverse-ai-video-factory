@@ -736,5 +736,96 @@ class TestHelpers(ReviewTestCase):
             self.assertFalse(story_review.is_editable({"status": status}))
 
 
+# ---------------------------------------------------------------------------
+# get_edit_problem(): a dry run of save_story_edits()
+# ---------------------------------------------------------------------------
+class TestEditProblem(ReviewTestCase):
+    def test_valid_edit_has_no_problem(self):
+        story_id = self.save_valid()
+        saved = story_review.load_story(story_id)
+        edited = copy.deepcopy(saved)
+        self.assertIsNone(story_review.get_edit_problem(saved, edited))
+        edited["title"] = "A new title"
+        edited["scenes"][0]["narration"] += " one more"
+        self.assertIsNone(story_review.get_edit_problem(saved, edited))
+
+    def test_reports_the_reason_save_would_refuse(self):
+        story_id = self.save_valid()
+        saved = story_review.load_story(story_id)
+
+        cases = {
+            "too short": lambda e: [s.__setitem__("narration", "short") for s in e["scenes"]],
+            "too long": lambda e: e["scenes"][0].__setitem__(
+                "narration", e["scenes"][0]["narration"] + " " + words(100, "pad")
+            ),
+            "dialogue text cannot be empty": lambda e: e["scenes"][1]["dialogues"][0].__setitem__(
+                "line", "  "
+            ),
+            "Characters": lambda e: e["characters"][0].__setitem__("role", "Changed"),
+            "speaker cannot be changed": lambda e: e["scenes"][0]["dialogues"][0].__setitem__(
+                "character", "Meetu"
+            ),
+            "location cannot be changed": lambda e: e["scenes"][0].__setitem__("location", "X"),
+            "cannot be empty": lambda e: e.__setitem__("title", ""),
+            "Scene 3": lambda e: e["scenes"][2].__setitem__("description", ""),
+        }
+        for expected, change in cases.items():
+            with self.subTest(expected=expected):
+                edited = copy.deepcopy(saved)
+                change(edited)
+                problem = story_review.get_edit_problem(saved, edited)
+                self.assertIsNotNone(problem)
+                self.assertIn(expected, problem)
+
+    def test_invalid_shapes_are_reported_not_raised(self):
+        story_id = self.save_valid()
+        saved = story_review.load_story(story_id)
+        for bad in (None, "text", 5, [], {"scenes": "x"}):
+            with self.subTest(bad=bad):
+                self.assertIsInstance(story_review.get_edit_problem(saved, bad), str)
+
+    def test_get_edit_problem_agrees_with_save_story_edits(self):
+        """The helper says 'no problem' exactly when a real save succeeds."""
+        saved_id = self.save_valid()
+        saved = story_review.load_story(saved_id)
+
+        def add_words(e):
+            e["scenes"][0]["narration"] += " plus words"
+
+        changes = [
+            lambda e: None,
+            add_words,
+            lambda e: e.__setitem__("summary", "New summary"),
+            lambda e: e["scenes"][4].__setitem__("narration", ""),
+            lambda e: e["scenes"][4]["dialogues"][0].__setitem__("line", ""),
+            lambda e: e["scenes"].pop(),
+            lambda e: e["characters"].pop(),
+            lambda e: e.__setitem__("genre", "Comedy"),
+            lambda e: [s.__setitem__("narration", "x") for s in e["scenes"]],
+        ]
+        for number, change in enumerate(changes):
+            with self.subTest(case=number):
+                edited = copy.deepcopy(saved)
+                change(edited)
+                problem = story_review.get_edit_problem(saved, edited)
+                try:
+                    story_review.save_story_edits(saved_id, copy.deepcopy(edited))
+                    saved_ok = True
+                except story_review.StoryReviewError:
+                    saved_ok = False
+                self.assertEqual(problem is None, saved_ok)
+                if saved_ok:  # keep the stored story in sync for the next case
+                    saved = story_review.load_story(saved_id)
+
+    def test_get_edit_problem_never_saves_anything(self):
+        story_id = self.save_valid()
+        saved = story_review.load_story(story_id)
+        edited = copy.deepcopy(saved)
+        edited["title"] = "Not saved"
+        before = self.raw_row(story_id)
+        story_review.get_edit_problem(saved, edited)
+        self.assertEqual(self.raw_row(story_id), before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,8 @@ Run with:
 import streamlit as st
 import sys
 from pathlib import Path
+import copy
+from datetime import datetime
 
 # Streamlit runs from app/, so add the project root to find the database package.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -17,6 +19,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from database import db
 from core.production_manager import ProductionError, produce_story
+from core import story_agent, story_review
+from core import scene_manager, visual_production
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -28,6 +32,8 @@ APP_VERSION = "0.1.0 (Milestone 1)"
 PAGES = [
     "🏠 Dashboard",
     "🎬 Create Cartoon Episode",
+    "✅ Story Review",
+    "🎨 Visual Production",
     "📱 Create YouTube Short",
     "🧸 Manage Characters",
     "📜 Production History",
@@ -475,9 +481,587 @@ def page_production_history() -> None:
     st.info("No productions yet. Created episodes and Shorts will be listed here.")
 
 
+# ---------------------------------------------------------------------------
+# Story Review page
+# ---------------------------------------------------------------------------
+# Session-state keys used only by the Story Review page.
+_REVIEW_DRAFTS = "review_drafts"  # {story_id: {field: typed text}} - unsaved edits
+_REVIEW_VERSIONS = "review_versions"  # {story_id: int} - bumped after a save/approve
+_REVIEW_SELECTED = "review_selected_id"  # the story chosen in the selector
+_REVIEW_SELECT_KEY = "review_story_select"  # widget key of the selector
+_REVIEW_SEEN = "review_seen_status"  # {story_id: status last shown on screen}
+_REVIEW_FLASH = "review_flash"  # one-time success message
+
+
+def _review_text(value) -> str:
+    return "" if value is None else str(value)
+
+
+def _review_scenes(story: dict) -> list:
+    scenes = story.get("scenes")
+    return scenes if isinstance(scenes, list) else []
+
+
+def _review_dialogues(scene: dict) -> list:
+    dialogues = scene.get("dialogues")
+    return dialogues if isinstance(dialogues, list) else []
+
+
+def _review_saved_values(story: dict) -> dict:
+    """Flatten the editable text of a story into {field name: text}."""
+    values = {
+        "title": _review_text(story.get("title")),
+        "moral": _review_text(story.get("moral")),
+        "summary": _review_text(story.get("summary")),
+    }
+    for i, scene in enumerate(_review_scenes(story)):
+        if not isinstance(scene, dict):
+            continue
+        values[f"s{i}_description"] = _review_text(scene.get("description"))
+        values[f"s{i}_narration"] = _review_text(scene.get("narration"))
+        for j, line in enumerate(_review_dialogues(scene)):
+            if isinstance(line, dict):
+                values[f"s{i}_d{j}"] = _review_text(line.get("line"))
+    return values
+
+
+def _review_apply_values(story: dict, values: dict) -> dict:
+    """Return a copy of the story with the typed text put back in place."""
+    edited = copy.deepcopy(story)
+    edited["title"] = values["title"]
+    edited["moral"] = values["moral"]
+    edited["summary"] = values["summary"]
+    for i, scene in enumerate(_review_scenes(edited)):
+        if not isinstance(scene, dict):
+            continue
+        scene["description"] = values[f"s{i}_description"]
+        scene["narration"] = values[f"s{i}_narration"]
+        for j, line in enumerate(_review_dialogues(scene)):
+            if isinstance(line, dict):
+                line["line"] = values[f"s{i}_d{j}"]
+    return edited
+
+
+def _review_key(story_id: int, version_tag, field: str) -> str:
+    return f"rv_{story_id}_{version_tag}_{field}"
+
+
+def _review_remember(story_id: int, field: str, widget_key: str) -> None:
+    """
+    on_change callback: copy the typed text into the draft store.
+
+    Streamlit deletes the value of a widget that is not drawn in a run (for
+    example when another page is open). Callbacks run before the page script,
+    so the text is safe in the draft store even if the page is switched in
+    the same moment the text box is committed.
+    """
+    drafts = st.session_state.setdefault(_REVIEW_DRAFTS, {})
+    drafts.setdefault(story_id, {})[field] = st.session_state[widget_key]
+
+
+def _review_remember_selection() -> None:
+    """on_change callback for the story selector."""
+    st.session_state[_REVIEW_SELECTED] = st.session_state[_REVIEW_SELECT_KEY]
+
+
+def _review_do(story_id: int, action, success_message: str, reset_editor: bool) -> None:
+    """
+    Run one review action.
+
+    On success: show the message after a rerun. If reset_editor is True the
+    story's draft is cleared and its widget version is bumped, so the editor
+    reloads from SQLite. On failure: show the error and keep everything typed.
+    """
+    try:
+        result = action()
+    except story_review.StoryReviewError as exc:
+        st.error(str(exc))
+        return
+    if isinstance(result, dict) and result.get("status"):
+        # Our own change, so it must not be reported as a surprise next time.
+        st.session_state.setdefault(_REVIEW_SEEN, {})[story_id] = result["status"]
+    if reset_editor:
+        st.session_state.setdefault(_REVIEW_DRAFTS, {}).pop(story_id, None)
+        versions = st.session_state.setdefault(_REVIEW_VERSIONS, {})
+        versions[story_id] = versions.get(story_id, 0) + 1
+    st.session_state[_REVIEW_FLASH] = success_message
+    st.rerun()
+
+
+def _format_duration(seconds) -> str:
+    minutes, secs = divmod(int(seconds or 0), 60)
+    return f"{minutes}m {secs:02d}s"
+
+
+def _format_created(timestamp) -> str:
+    """Stored UTC time shown in the computer's local time."""
+    try:
+        return datetime.fromisoformat(timestamp).astimezone().strftime("%d %b %Y, %H:%M")
+    except (TypeError, ValueError):
+        return _review_text(timestamp)
+
+
+def page_story_review() -> None:
+    render_page_header(
+        "✅ Story Review",
+        "Review, edit, approve or reject saved stories. "
+        "Only approved stories can move on to visual production.",
+    )
+
+    flash = st.session_state.pop(_REVIEW_FLASH, None)
+    if flash:
+        st.success(flash)
+
+    # ------------------------------ Story list ------------------------------
+    try:
+        stories = story_review.list_stories()
+    except story_review.StoryReviewError as exc:
+        st.error(str(exc))
+        return
+    if not stories:
+        st.info("No saved stories yet. Generate one on the Create Cartoon Episode page.")
+        return
+
+    st.dataframe(
+        [
+            {
+                "ID": item["story_id"],
+                "Title": item["title"],
+                "Status": item["status"].replace("_", " ").title(),
+                "Words": item["spoken_word_count"],
+                "Duration": _format_duration(item["estimated_duration_seconds"]),
+                "Created": _format_created(item["created_at"]),
+            }
+            for item in stories
+        ],
+        hide_index=True,
+    )
+
+    ids = [item["story_id"] for item in stories]
+    # The option text never changes when a story is edited, approved or rejected.
+    # (If it did, the browser would treat the selector as a new widget and jump
+    # back to the first story.) Titles and statuses are in the table above.
+    labels = {
+        item["story_id"]: f"Story #{item['story_id']} · created {_format_created(item['created_at'])}"
+        for item in stories
+    }
+    # The selector has a fixed key and no index argument, so its identity never
+    # changes. Its value is filled from the remembered choice when it is missing.
+    remembered = st.session_state.get(_REVIEW_SELECTED)
+    if st.session_state.get(_REVIEW_SELECT_KEY) not in ids:
+        st.session_state[_REVIEW_SELECT_KEY] = remembered if remembered in ids else ids[0]
+    story_id = st.selectbox(
+        "Select a story",
+        ids,
+        format_func=lambda value: labels[value],
+        key=_REVIEW_SELECT_KEY,
+        on_change=_review_remember_selection,
+    )
+    st.session_state[_REVIEW_SELECTED] = story_id
+
+    try:
+        saved = story_review.load_story(story_id)
+    except story_review.StoryReviewError as exc:
+        st.error(str(exc))
+        return
+
+    status = saved["status"]
+    editable = story_review.is_editable(saved)
+
+    # Tell the user if the status changed behind their back (another tab, say).
+    seen = st.session_state.setdefault(_REVIEW_SEEN, {})
+    previous_status = seen.get(story_id)
+    if previous_status is not None and previous_status != status:
+        st.warning(
+            f"This story's status changed from '{previous_status}' to '{status}' "
+            "since you last looked at it (for example in another browser tab)."
+        )
+    seen[story_id] = status
+
+    # ------------- Editor state: draft store + versioned widget keys -------------
+    version = st.session_state.get(_REVIEW_VERSIONS, {}).get(story_id, 0)
+    draft = st.session_state.get(_REVIEW_DRAFTS, {}).get(story_id, {})
+    if draft and not editable:
+        # Never show unsaved text inside a locked story, and never drop it silently.
+        st.warning(
+            f"Your earlier unsaved edits could not be saved because this story is now "
+            f"'{status}'. They are not shown."
+        )
+        st.session_state[_REVIEW_DRAFTS].pop(story_id, None)
+        draft = {}
+    # Locked stories use their own widget keys, so they always show the saved text.
+    version_tag = f"{version}" if editable else f"{version}L"
+    saved_values = _review_saved_values(saved)
+
+    # Fill any widget that has no value yet: unsaved draft first, else saved text.
+    for field, text in saved_values.items():
+        key = _review_key(story_id, version_tag, field)
+        if key not in st.session_state:
+            st.session_state[key] = draft.get(field, text)
+
+    # What is typed right now (read before the widgets below are drawn).
+    typed = {
+        field: st.session_state[_review_key(story_id, version_tag, field)]
+        for field in saved_values
+    }
+    edited = _review_apply_values(saved, typed)
+    unsaved = story_review.has_unsaved_changes(saved, edited)
+
+    def _widget(field: str) -> dict:
+        key = _review_key(story_id, version_tag, field)
+        return {
+            "key": key,
+            "disabled": not editable,
+            "on_change": _review_remember,
+            "args": (story_id, field, key),
+        }
+
+    # ------------------------------ Status banner ------------------------------
+    if status == "draft":
+        st.info("Draft: you can edit, approve or reject this story.")
+    elif status == "rejected":
+        st.warning("Rejected: you can still edit it. Reopen it as a draft to approve it.")
+    elif status == "approved":
+        st.success("Approved: ready for visual production. The content is locked.")
+    else:
+        st.info(f"Status '{status.replace('_', ' ')}': the content is locked.")
+
+    # ------------------------------ Live counts ------------------------------
+    counts = story_review.preview_counts(edited)
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Story ID", saved["story_id"])
+    if counts is None:
+        col2.metric("Spoken Words", "-")
+        col3.metric("Est. Duration", "-")
+    else:
+        words, seconds = counts
+        change = words - int(saved.get("spoken_word_count") or 0)
+        col2.metric("Spoken Words", words, delta=change if change else None)
+        col3.metric("Est. Duration", _format_duration(seconds))
+    col4.metric("Status", status.replace("_", " ").title())
+    st.caption(
+        f"Allowed: {story_agent.MIN_SPOKEN_WORDS}-{story_agent.MAX_SPOKEN_WORDS} spoken words "
+        "(narration + dialogue). Visual descriptions are not counted. "
+        "Counts update when you click outside a text box."
+    )
+
+    # ------------------------------ Validation messages ------------------------------
+    saved_problem = story_review.get_validation_problem(saved)
+    if editable:
+        problem = story_review.get_edit_problem(saved, edited)
+        if unsaved:
+            st.warning("You have unsaved changes. Save them before approving the story.")
+        if problem:
+            st.warning(f"Validation problem: {problem}")
+        elif unsaved:
+            st.success("The edited text passes all validation checks and can be saved.")
+        else:
+            st.success("The saved story passes all validation checks.")
+
+    # ------------------------------ Actions ------------------------------
+    prefix = f"rv_{story_id}_{version}"
+    if status == "draft":
+        save_col, approve_col, reject_col = st.columns(3)
+        save_clicked = save_col.button(
+            "💾 Save Changes", type="primary", disabled=not unsaved, key=f"{prefix}_save"
+        )
+        approve_blocked = unsaved or saved_problem is not None
+        approve_clicked = approve_col.button(
+            "✅ Approve Story", disabled=approve_blocked, key=f"{prefix}_approve"
+        )
+        reject_clicked = reject_col.button("❌ Reject Story", key=f"{prefix}_reject")
+
+        if unsaved:
+            st.caption("Approval is disabled until your changes are saved.")
+        elif saved_problem:
+            st.caption(f"Approval is disabled: {saved_problem}")
+
+        if save_clicked:
+            _review_do(
+                story_id,
+                lambda: story_review.save_story_edits(story_id, edited),
+                "Changes saved. The word count and duration were recalculated.",
+                reset_editor=True,
+            )
+        if approve_clicked:
+            _review_do(
+                story_id,
+                lambda: story_review.approve_story(story_id, edited),
+                "Story approved.",
+                reset_editor=True,
+            )
+        if reject_clicked:
+            # Unsaved text is kept: the draft store and widget keys are not reset.
+            _review_do(
+                story_id,
+                lambda: story_review.reject_story(story_id),
+                "Story rejected.",
+                reset_editor=False,
+            )
+    elif status == "rejected":
+        save_col, reopen_col = st.columns(2)
+        save_clicked = save_col.button(
+            "💾 Save Changes", type="primary", disabled=not unsaved, key=f"{prefix}_save"
+        )
+        reopen_clicked = reopen_col.button("↩️ Reopen as Draft", key=f"{prefix}_reopen")
+
+        if save_clicked:
+            _review_do(
+                story_id,
+                lambda: story_review.save_story_edits(story_id, edited),
+                "Changes saved. The word count and duration were recalculated.",
+                reset_editor=True,
+            )
+        if reopen_clicked:
+            # Unsaved text is kept: the draft store and widget keys are not reset.
+            _review_do(
+                story_id,
+                lambda: story_review.reopen_story(story_id),
+                "Story reopened as a draft.",
+                reset_editor=False,
+            )
+
+    # ------------------------------ Editor ------------------------------
+    st.markdown("#### Story")
+    st.text_input("Title", **_widget("title"))
+    st.text_area("Moral", height=80, **_widget("moral"))
+    st.text_area("Summary", height=100, **_widget("summary"))
+    st.caption(
+        f"Topic: {_review_text(saved.get('topic'))}  |  Genre: {_review_text(saved.get('genre'))}"
+        "  (locked)"
+    )
+
+    st.markdown("#### Characters (locked)")
+    for c, character in enumerate(saved.get("characters") or []):
+        if not isinstance(character, dict):
+            continue
+        name = _review_text(character.get("name"))
+        role = _review_text(character.get("role"))
+        # A fixed key keeps an expander open or closed as you left it, even when
+        # messages appear or disappear above it.
+        with st.expander(
+            f"🧸 {name} - {role}" if role else f"🧸 {name}", key=f"rv_{story_id}_char{c}"
+        ):
+            st.markdown(f"**Visual description:** {_review_text(character.get('visual_description'))}")
+            st.markdown(f"**Personality:** {_review_text(character.get('personality'))}")
+
+    scenes = _review_scenes(saved)
+    st.markdown(f"#### Scenes ({len(scenes)})")
+    for i, scene in enumerate(scenes):
+        if not isinstance(scene, dict):
+            continue
+        # The label never changes while you type, so the expander stays open.
+        label = f"Scene {scene.get('scene_number', i + 1)}"
+        if scene.get("location"):
+            label += f" - {scene['location']}"
+        with st.expander(f"🎞️ {label}", expanded=(i == 0), key=f"rv_{story_id}_scene{i}"):
+            st.text_area("Visual description", height=100, **_widget(f"s{i}_description"))
+            st.text_area("Narration", height=110, **_widget(f"s{i}_narration"))
+            for j, line in enumerate(_review_dialogues(scene)):
+                if isinstance(line, dict):
+                    speaker = _review_text(line.get("character")) or "Speaker"
+                    st.text_input(f"{speaker} says", **_widget(f"s{i}_d{j}"))
+
+
+# ---------------------------------------------------------------------------
+# Visual Production page (read-only: no images are generated here)
+# ---------------------------------------------------------------------------
+# Session-state keys used only by the Visual Production page.
+_VP_STORY_KEY = "vp_story_select"  # widget key of the story selector
+_VP_STORY_ID = "vp_story_id"  # the story chosen in the selector
+_VP_SCENES = "vp_scene_numbers"  # {story_id: scene number chosen for that story}
+_VP_TABS_KEY = "vp_prompt_tabs"
+
+_VP_GENERATE_TEXT = "🖼️ Generate image (coming in a later milestone)"
+
+
+def _vp_remember_story() -> None:
+    """on_change callback for the story selector."""
+    st.session_state[_VP_STORY_ID] = st.session_state[_VP_STORY_KEY]
+
+
+def _vp_remember_scene(story_id: int, widget_key: str) -> None:
+    """on_change callback for the scene selector (one remembered scene per story)."""
+    st.session_state.setdefault(_VP_SCENES, {})[story_id] = st.session_state[widget_key]
+
+
+def _vp_placeholder(aspect_css: str, ratio_text: str, max_width: str) -> None:
+    """A dashed box where the generated image will appear later. Pure HTML, no image."""
+    st.markdown(
+        f'<div style="aspect-ratio:{aspect_css}; max-width:{max_width}; width:100%; '
+        "border:2px dashed rgba(150,150,150,0.7); border-radius:12px; display:flex; "
+        "flex-direction:column; align-items:center; justify-content:center; "
+        'text-align:center; padding:12px; margin:8px 0;">'
+        "<div style=\"font-size:2rem;\">🖼️</div>"
+        f"<div><b>Image preview ({ratio_text})</b></div>"
+        "<div style=\"opacity:0.75;\">No image has been generated yet.</div>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def page_visual_production() -> None:
+    render_page_header(
+        "🎨 Visual Production",
+        "Review the scene breakdown and image prompts of stories that are ready for "
+        "visual production. This page only shows information: it does not generate images.",
+    )
+
+    # ------------------------------ Eligible stories ------------------------------
+    try:
+        stories = visual_production.list_eligible_stories()
+    except visual_production.VisualProductionError as exc:
+        st.error(str(exc))
+        return
+    if not stories:
+        st.info(
+            "No stories are ready for visual production yet. Approve a story on the "
+            "Story Review page first."
+        )
+        return
+
+    ids = [item["story_id"] for item in stories]
+    # The option text never changes (no title or status), so the selector keeps its
+    # identity in the browser. The title is shown below the selector instead.
+    labels = {
+        item["story_id"]: f"Story #{item['story_id']} · created {_format_created(item['created_at'])}"
+        for item in stories
+    }
+    remembered = st.session_state.get(_VP_STORY_ID)
+    if st.session_state.get(_VP_STORY_KEY) not in ids:
+        st.session_state[_VP_STORY_KEY] = remembered if remembered in ids else ids[0]
+    story_id = st.selectbox(
+        "Select a story",
+        ids,
+        format_func=lambda value: labels[value],
+        key=_VP_STORY_KEY,
+        on_change=_vp_remember_story,
+    )
+    st.session_state[_VP_STORY_ID] = story_id
+
+    # ------------------------------ Scene breakdown ------------------------------
+    try:
+        breakdown = scene_manager.build_scene_breakdown(story_id)
+    except scene_manager.StoryNotApprovedError as exc:
+        st.warning(f"This story can no longer enter production. {exc}")
+        return
+    except scene_manager.SceneBreakdownError as exc:
+        st.error(f"Could not break this story into scenes. {exc}")
+        return
+
+    st.subheader(breakdown["title"])
+    st.caption(f"Story #{story_id}")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Scenes", breakdown["scene_count"])
+    col2.metric("Est. Duration", _format_duration(breakdown["total_duration_seconds"]))
+    col3.metric("Spoken Words", breakdown["total_spoken_words"])
+    col4.metric("Status", str(breakdown["status"]).replace("_", " ").title())
+
+    warnings = breakdown["warnings"]
+    if warnings:
+        with st.expander(f"⚠️ Warnings ({len(warnings)})", key=f"vp_{story_id}_warnings"):
+            for message in warnings:
+                st.markdown(f"- {message}")
+
+    st.markdown("#### Scenes")
+    st.dataframe(visual_production.scene_table_rows(breakdown), hide_index=True)
+
+    # ------------------------------ Scene selection ------------------------------
+    scenes = breakdown["scenes"]
+    numbers = [scene["scene_number"] for scene in scenes]
+    scene_labels = {
+        scene["scene_number"]: (
+            f"Scene {scene['scene_number']} · {scene['location']}"
+            if scene["location"]
+            else f"Scene {scene['scene_number']}"
+        )
+        for scene in scenes
+    }
+    scene_key = f"vp_scene_{story_id}"
+    remembered_scene = st.session_state.get(_VP_SCENES, {}).get(story_id)
+    if st.session_state.get(scene_key) not in numbers:
+        st.session_state[scene_key] = remembered_scene if remembered_scene in numbers else numbers[0]
+    scene_number = st.selectbox(
+        "Select a scene",
+        numbers,
+        format_func=lambda value: scene_labels[value],
+        key=scene_key,
+        on_change=_vp_remember_scene,
+        args=(story_id, scene_key),
+    )
+    st.session_state.setdefault(_VP_SCENES, {})[story_id] = scene_number
+    scene = next(item for item in scenes if item["scene_number"] == scene_number)
+
+    # ------------------------------ Scene details ------------------------------
+    status = visual_production.scene_status(scene)
+    st.markdown(f"#### Scene {scene['scene_number']}")
+    if scene["location"]:
+        st.caption(f"Location: {scene['location']}")
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric("Duration", f"{scene['estimated_duration_seconds']}s")
+    d2.metric("Spoken Words", scene["spoken_word_count"])
+    d3.metric("Prompts", status["prompts"])
+    d4.metric("Image", status["image"])
+
+    scene_warnings = [m for m in warnings if m.startswith(f"Scene {scene['scene_number']}:")]
+    for message in scene_warnings:
+        st.warning(message)
+
+    st.markdown("**Original scene description**")
+    st.write(scene["description"])
+    with st.expander("🗣️ Narration and dialogue", key=f"vp_{story_id}_{scene_number}_speech"):
+        st.markdown(f"**Narration:** {scene['narration']}")
+        for line in scene["dialogues"]:
+            st.markdown(f"- **{line['character']}:** {line['line']}")
+        if not scene["dialogues"]:
+            st.caption("This scene has narration only.")
+
+    st.markdown("**Characters in this scene**")
+    if not scene["characters_present"]:
+        st.info(
+            "No character was identified in this scene. The image prompts describe the "
+            "environment only."
+        )
+    for index, character in enumerate(scene["characters_present"]):
+        title = f"🧸 {character['name']}"
+        if character["role"]:
+            title += f" - {character['role']}"
+        with st.expander(title, key=f"vp_{story_id}_{scene_number}_char{index}"):
+            st.markdown(f"**Visual description:** {character['visual_description']}")
+            st.markdown(f"**Personality:** {character['personality']}")
+            st.caption("Detected from: " + ", ".join(character["sources"]))
+
+    # ------------------------------ Prompts and previews ------------------------------
+    st.markdown("#### Image prompts")
+    tab_landscape, tab_vertical = st.tabs(
+        ["Landscape 16:9", "Vertical 9:16"], key=_VP_TABS_KEY
+    )
+    with tab_landscape:
+        st.caption("For long-form episodes (1920x1080).")
+        st.code(scene["landscape_prompt"], language=None, wrap_lines=True)
+        _vp_placeholder("16 / 9", "16:9", "720px")
+        st.button(
+            _VP_GENERATE_TEXT,
+            disabled=True,
+            key=f"vp_{story_id}_{scene_number}_generate_landscape",
+        )
+    with tab_vertical:
+        st.caption("For YouTube Shorts (1080x1920).")
+        st.code(scene["vertical_prompt"], language=None, wrap_lines=True)
+        _vp_placeholder("9 / 16", "9:16", "300px")
+        st.button(
+            _VP_GENERATE_TEXT,
+            disabled=True,
+            key=f"vp_{story_id}_{scene_number}_generate_vertical",
+        )
+    st.caption("No images are generated in this version. Nothing on this page is saved.")
+
+
 PAGE_HANDLERS = {
     "🏠 Dashboard": page_dashboard,
     "🎬 Create Cartoon Episode": page_create_episode,
+    "✅ Story Review": page_story_review,
+    "🎨 Visual Production": page_visual_production,
     "📱 Create YouTube Short": page_create_short,
     "🧸 Manage Characters": page_manage_characters,
     "📜 Production History": page_production_history,

@@ -38,5 +38,13 @@ htmlcov/
 *.tmp
 *.bak
 
+# Temporary development scripts
+apply_story_review.py
+apply_visual_production.py
+visual_production_page_block_for_main.py
+
+# Local development backups
+backup_before_story_review/
+backup_before_visual_production/
 
 
